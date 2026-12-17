@@ -362,8 +362,11 @@ jobs:
               *"etimedout"*|*"timed out"*|*"timeout"*|*"deadline exceeded"*)
                 printf 'timeout_error'; return ;;
             esac
+            # A download server that turned the build away (Maven Central's
+            # "429 Too Many Requests" to GitHub's shared machines) or was down
+            # ("Received status code 503 from server") is network trouble too.
             case "$lc" in
-              *"econnreset"*|*"econnrefused"*|*"getaddrinfo"*|*"network is unreachable"*|*"could not resolve host"*|*"tls handshake"*)
+              *"econnreset"*|*"econnrefused"*|*"getaddrinfo"*|*"network is unreachable"*|*"could not resolve host"*|*"tls handshake"*|*"too many requests"*|*"status code 429"*|*"received status code 5"*)
                 printf 'network_error'; return ;;
             esac
             case "$lc" in
@@ -2383,6 +2386,63 @@ jobs:
             sed -i -E '/^[[:space:]]*org\.gradle\.java\.home[[:space:]]*[=:]/d' "$f"
             lov_report log "Ignored org.gradle.java.home in $f for this build: it names a Java folder that is on your computer, not on GitHub's build machine, so Gradle uses the machine's own Java. Your repo is unchanged." warn
           done
+      - name: Get Maven Central's files from Google's copy
+        shell: bash
+        run: |
+          init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$init_dir"
+          cat > "$init_dir/corenna-maven-mirror.gradle" <<'GRADLE'
+          // Corenna: Maven Central through Google's copy of it, for this build only.
+          if (System.getenv('CORENNA_MAVEN_MIRROR') == 'off') return
+
+          def centralHosts = ['repo.maven.apache.org', 'repo1.maven.org'] as Set
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+          def useMirror = { RepositoryHandler repos ->
+            repos.withType(MavenArtifactRepository).configureEach { repo ->
+              def url = repo.url
+              if (url == null || !centralHosts.contains(url.host) || !(url.path ?: '').startsWith('/maven2')) return
+              repo.url = mirrorUrl
+              if (System.getProperty('corenna.mavenMirror.announced') == null) {
+                System.setProperty('corenna.mavenMirror.announced', 'true')
+                println "Corenna: files from Maven Central come from Google's copy of it for this build."
+              }
+            }
+          }
+
+          beforeSettings { settings ->
+            useMirror(settings.pluginManagement.repositories)
+            useMirror(settings.buildscript.repositories)
+            try {
+              useMirror(settings.dependencyResolutionManagement.repositories)
+            } catch (MissingPropertyException ignored) {
+              // Gradle before 6.8 has no dependencyResolutionManagement.
+            }
+          }
+
+          beforeProject { project ->
+            useMirror(project.buildscript.repositories)
+            useMirror(project.repositories)
+          }
+
+          GRADLE
+          cat > /tmp/corenna_maven_retry <<'BASH'
+          #!/usr/bin/env bash
+          set -u
+          out="$(mktemp)"
+          "$@" 2>&1 | tee "$out"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ] && [ "${CORENNA_MAVEN_MIRROR:-}" != "off" ] && grep -q 'https://maven-central\.storage-download\.googleapis\.com/' "$out"; then
+            rm -f "$out"
+            echo "Corenna: Google's copy of Maven Central didn't give this build every file it needs, so it runs once more with files from Maven Central itself."
+            CORENNA_MAVEN_MIRROR=off "$@"
+            exit $?
+          fi
+          rm -f "$out"
+          exit "$status"
+
+          BASH
+          chmod +x /tmp/corenna_maven_retry
       - name: Configure Android signing
         working-directory: ${{ env.APP_DIR }}
         shell: bash
@@ -2521,7 +2581,7 @@ jobs:
       - name: Build Android artifact
         working-directory: ${{ env.APP_DIR }}/android
         shell: bash
-        run: lov_report run "Gradle build" bash -lc 'chmod +x ./gradlew && ./gradlew "$ANDROID_BUILD_TASK" --no-daemon -Pversion="$APP_VERSION" -PversionCode="$BUILD_NUMBER" -PcorennaVersionCode="$BUILD_NUMBER"'
+        run: lov_report run "Gradle build" corenna_maven_retry bash -lc 'chmod +x ./gradlew && ./gradlew "$ANDROID_BUILD_TASK" --no-daemon -Pversion="$APP_VERSION" -PversionCode="$BUILD_NUMBER" -PcorennaVersionCode="$BUILD_NUMBER"'
       - name: Report the Android target
         if: success()
         working-directory: ${{ env.APP_DIR }}
