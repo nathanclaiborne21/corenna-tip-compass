@@ -2292,13 +2292,68 @@ jobs:
                 fi
               fi
             fi
+            # Firebase's settings file for Android, google-services.json. People
+            # commit it next to package.json, or at android/app/ with nothing
+            # else of an Android project. Without it in place, an app with a push
+            # plugin closes when it asks to turn on notifications.
+            LOV_GOOGLE_SERVICES=""
+            for f in android/app/google-services.json google-services.json "$GITHUB_WORKSPACE/google-services.json"; do
+              if [ -f "$f" ]; then
+                cp "$f" /tmp/lov_google_services.json
+                LOV_GOOGLE_SERVICES="$f"
+                break
+              fi
+            done
+            if [ -d android ] && [ -z "$(find android -type f ! -path android/app/google-services.json | head -n 1)" ]; then
+              rm -rf android
+            fi
+            LOV_NEW_NATIVE=""
             if [ ! -d android ]; then
               npx --no-install cap add android
+              LOV_NEW_NATIVE=1
+            fi
+            if [ -n "$LOV_GOOGLE_SERVICES" ] && [ ! -f android/app/google-services.json ]; then
+              # Only when it is for this app: Google's plugin stops a build whose
+              # package ID the file doesn't list.
+              LOV_APP_ID="$(grep -oE 'applicationId[ =]+["'"'"'][^"'"'"']+' android/app/build.gradle 2>/dev/null | head -n 1 | sed -E 's/.*["'"'"']//')" || LOV_APP_ID=""
+              if LOV_APP_ID="$LOV_APP_ID" node -e '
+                const file = JSON.parse(require("fs").readFileSync("/tmp/lov_google_services.json", "utf8"));
+                const ids = (file.client || []).map((c) => (((c.client_info || {}).android_client_info || {}).package_name));
+                process.exit(ids.includes(process.env.LOV_APP_ID) ? 0 : 1);
+              ' 2>/dev/null; then
+                cp /tmp/lov_google_services.json android/app/google-services.json
+                echo "Put $LOV_GOOGLE_SERVICES in android/app/, for Firebase"
+              else
+                echo "::warning::$LOV_GOOGLE_SERVICES doesn't list this app's package ID ($LOV_APP_ID), so this build leaves Firebase off. In the Firebase console, add an Android app with that ID and download the file again."
+              fi
             fi
             if [ -f resources/icon.png ]; then
               npx --no-install capacitor-assets generate --android || true
             fi
             npx --no-install cap sync android
+            if [ -n "$LOV_NEW_NATIVE" ]; then
+              node -e '
+                const fs = require("fs");
+                const appId = JSON.parse(fs.readFileSync("android/app/src/main/assets/capacitor.config.json", "utf8")).appId || "";
+                const scheme = appId.toLowerCase().replace(/_/g, "");
+                if (!/^[a-z][a-z0-9+.-]*$/.test(scheme)) throw new Error("no usable app ID");
+                const file = "android/app/src/main/AndroidManifest.xml";
+                const xml = fs.readFileSync(file, "utf8");
+                const at = xml.indexOf("</activity>");
+                if (at < 0) throw new Error("no activity in AndroidManifest.xml");
+                if (!/android:scheme=/.test(xml)) {
+                  const filter = ["",
+                    "            <intent-filter>",
+                    "                <action android:name=\"android.intent.action.VIEW\" />",
+                    "                <category android:name=\"android.intent.category.DEFAULT\" />",
+                    "                <category android:name=\"android.intent.category.BROWSABLE\" />",
+                    "                <data android:scheme=\"" + scheme + "\" />",
+                    "            </intent-filter>", "", "        "].join("\n");
+                  fs.writeFileSync(file, xml.slice(0, at).trimEnd() + "\n" + filter + xml.slice(at));
+                }
+                console.log("Links that start with " + scheme + ":// open this app");
+              ' || echo "::warning::Could not add the app link, so sign-in that runs in the browser cannot come back to the app in this build."
+            fi
             # @capacitor/background-runner 1.1 to 3.x (Capacitor 5 to 8) ships
             # its JavaScript engine as a local .aar, which the app only finds
             # when android/app/build.gradle lists the plugin's libs folder in
@@ -2436,6 +2491,13 @@ jobs:
             rm -f "$out"
             echo "Corenna: Google's copy of Maven Central didn't give this build every file it needs, so it runs once more with files from Maven Central itself."
             CORENNA_MAVEN_MIRROR=off "$@"
+            exit $?
+          fi
+          if [ "$status" -ne 0 ] && grep -Eq '^[[:space:]]*- https://plugins\.gradle\.org/|Could not (GET|HEAD|get resource|parse POM|download).*https://plugins\.gradle\.org/' "$out"; then
+            rm -f "$out"
+            echo "Corenna: the Gradle Plugin Portal didn't give this build every file it needs. It sometimes misses a file for a moment, so the build runs once more."
+            sleep "${CORENNA_RETRY_PAUSE:-20}"
+            "$@"
             exit $?
           fi
           rm -f "$out"
@@ -2581,7 +2643,7 @@ jobs:
       - name: Build Android artifact
         working-directory: ${{ env.APP_DIR }}/android
         shell: bash
-        run: lov_report run "Gradle build" corenna_maven_retry bash -lc 'chmod +x ./gradlew && ./gradlew "$ANDROID_BUILD_TASK" --no-daemon -Pversion="$APP_VERSION" -PversionCode="$BUILD_NUMBER" -PcorennaVersionCode="$BUILD_NUMBER"'
+        run: lov_report run "Gradle build" corenna_maven_retry bash -lc 'chmod +x ./gradlew && ./gradlew "$ANDROID_BUILD_TASK" --no-daemon -Pversion="$APP_VERSION" -PversionCode="$BUILD_NUMBER" -PcorennaVersionCode="$BUILD_NUMBER" ${CORENNA_GRADLE_ABI_ARG:+"$CORENNA_GRADLE_ABI_ARG"}'
       - name: Report the Android target
         if: success()
         working-directory: ${{ env.APP_DIR }}
