@@ -2516,23 +2516,77 @@ jobs:
         run: |
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
             mkdir -p android/app
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
-            # Capture the upload-certificate fingerprints. Output is captured,
-            # never printed: keytool -list -v echoes certificate details and we
-            # must not leak the store password or the raw dump into build logs.
-            ks_out="$(cd android/app && keytool -list -v -keystore release.keystore -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" 2>/dev/null)" || ks_out=""
-            ks_sha1="$(printf '%s\n' "$ks_out" | grep -E '^[[:space:]]*SHA1:' | head -n 1 | sed -E 's/^[[:space:]]*SHA1:[[:space:]]*//' | tr -d '\r' | tr '[:lower:]' '[:upper:]')"
-            ks_sha256="$(printf '%s\n' "$ks_out" | grep -E '^[[:space:]]*SHA256:' | head -n 1 | sed -E 's/^[[:space:]]*SHA256:[[:space:]]*//' | tr -d '\r' | tr '[:lower:]' '[:upper:]')"
+            ks_stop() { lov_report fail "Configure Android signing" "$1" "" "signing_error"; exit 1; }
+            if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore 2>/dev/null || [ ! -s android/app/release.keystore ]; then
+              ks_stop "This app's signing key file arrived empty or damaged. Upload it again on the Signing tab, then build again."
+            fi
+            # Open the key before building with it, and say what is wrong when it
+            # doesn't open. Until Dec 28, 2026 a password or alias that didn't fit
+            # ended this step without a word: grep found no fingerprint, and
+            # bash -e took that for a failure. A customer built six times without
+            # being told. keytool's own output is never printed: it holds
+            # certificate details. It reads the passwords from the environment.
+            ks_tool() { ( cd android/app && keytool -J-Duser.language=en "$@" -keystore release.keystore -storepass:env ANDROID_KEYSTORE_PASSWORD ) 2>&1 </dev/null; }
+            if ! ks_list="$(ks_tool -list)"; then
+              case "$ks_list" in
+                *"password was incorrect"*|*"password verification failed"*|*"tampered with"*|*"ntegrity check"*)
+                  ks_stop "The keystore password saved for this app doesn't open its key file. Enter it again on the Signing tab, then build again. If Corenna made this key, it's the password you got with \"Show keystore credentials\"." ;;
+                *)
+                  ks_stop "Java can't read this app's signing key file. Upload the .jks, .keystore or .p12 file you sign with on the Signing tab, then build again." ;;
+              esac
+            fi
+            ks_names="$(printf '%s\n' "$ks_list" | sed -nE 's/^(.*), [A-Z][a-z]{2,3}[.]? [0-9]{1,2}, [0-9]{4}, PrivateKeyEntry,.*$/\1/p')"
+            # Java ignores case in a key's name. Gradle gets the name as the file has it.
+            ks_plain() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//'; }
+            ks_match=""
+            while IFS= read -r ks_name; do
+              if [ "$(ks_plain "$ks_name")" = "$(ks_plain "$ANDROID_KEY_ALIAS")" ]; then ks_match="$ks_name"; fi
+            done <<< "$ks_names"
+            if [ -z "$ks_names" ]; then
+              ks_stop "This app's key file holds certificates but no signing key. Upload the key file itself on the Signing tab, then build again."
+            elif [ -n "$ks_match" ]; then
+              ANDROID_KEY_ALIAS="$ks_match"
+            else
+              if [ "$(printf '%s\n' "$ks_names" | wc -l)" -eq 1 ]; then
+                lov_report log "The key in this app's file is called \"$ks_names\", not the alias saved on the Signing tab: signing with it." info
+                ANDROID_KEY_ALIAS="$ks_names"
+              else
+                ks_stop "The key file has no key with the alias saved on the Signing tab. Its keys are called: $(printf '%s\n' "$ks_names" | paste -sd ',' - | sed 's/,/, /g'). Enter the one you sign with, then build again."
+              fi
+            fi
+            # Whether a password opens the key: a signing request can't be made
+            # without it. Java ignores the key password of a PKCS12 file, which
+            # has one password for both, and Gradle fails on a different one.
+            ks_key_opens() { ANDROID_KEY_PASSWORD="$1" ks_tool -certreq -alias "$ANDROID_KEY_ALIAS" -keypass:env ANDROID_KEY_PASSWORD >/dev/null; }
+            case "$ks_list" in
+              *"Keystore type: PKCS12"*|*"Keystore type: pkcs12"*) ks_one=1 ;;
+              *) ks_one="" ;;
+            esac
+            if [ -n "$ks_one" ] || ! ks_key_opens "$ANDROID_KEY_PASSWORD"; then
+              if ks_key_opens "$ANDROID_KEYSTORE_PASSWORD"; then
+                ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+              elif [ -z "$ks_one" ]; then
+                ks_stop "The keystore password is right, but the key password saved for this app doesn't open its key. Enter it again on the Signing tab, then build again."
+              fi
+            fi
+            # The upload certificate's fingerprints. Not finding them stops nothing.
+            ks_out="$(ks_tool -list -v -alias "$ANDROID_KEY_ALIAS")" || ks_out=""
+            ks_print() { printf '%s\n' "$ks_out" | sed -nE "s/^[[:space:]]*$1:[[:space:]]*([0-9A-Fa-f:]+).*$/\1/p" | sed -n 1p | tr '[:lower:]' '[:upper:]'; }
+            ks_sha1="$(ks_print SHA1)" || ks_sha1=""
+            ks_sha256="$(ks_print SHA256)" || ks_sha256=""
             ks_out=""
-            unset ks_out
+            unset ks_out ks_list
             if [ -n "$ks_sha1" ] && [ -n "$ks_sha256" ]; then
               lov_report fingerprint "$ks_sha1" "$ks_sha256"
               lov_report log "Upload certificate fingerprints recorded" success
             fi
+            # A .properties file takes a backslash as an escape, so it is doubled for
+            # the Groovy block below. The Kotlin one reads the file as plain text.
+            ks_prop() { if [ -f android/app/build.gradle.kts ]; then printf '%s' "$1"; else printf '%s' "$1" | sed 's/\\/\\\\/g'; fi; }
             cat > android/keystore.properties <<EOF
-          storePassword=$ANDROID_KEYSTORE_PASSWORD
-          keyPassword=$ANDROID_KEY_PASSWORD
-          keyAlias=$ANDROID_KEY_ALIAS
+          storePassword=$(ks_prop "$ANDROID_KEYSTORE_PASSWORD")
+          keyPassword=$(ks_prop "$ANDROID_KEY_PASSWORD")
+          keyAlias=$(ks_prop "$ANDROID_KEY_ALIAS")
           storeFile=release.keystore
           EOF
             # Idempotent: skip appending the lovableRelease signing block if a
