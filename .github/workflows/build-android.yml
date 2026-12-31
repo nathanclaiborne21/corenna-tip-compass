@@ -224,8 +224,12 @@ jobs:
           extract_summary() {
             # Pick the most descriptive line from a log file: prefer first line
             # containing error/failed/exception, else the last non-empty line.
-            local file="$1"
-            local s
+            # Read from a copy without the colours tools print on a build
+            # machine: a colour code before a line hid it from every pattern
+            # below that looks for the start of the line.
+            local file s cause
+            file="$(mktemp)"
+            LC_ALL=C sed "s/$(printf '\033')\[[0-9;]*[A-Za-z]//g" "$1" > "$file" 2>/dev/null || cp "$1" "$file"
             # A Dart compile error names the file, line and problem. Flutter
             # then prints "Target kernel_snapshot_program failed: Exception",
             # which the generic pattern below picks instead and which says
@@ -250,6 +254,22 @@ jobs:
             # with the cause on the line after it.
             if [ -z "$s" ]; then
               s="$(awk 'f && /[^[:space:]]/ { print; exit } /error during build:/ { f = 1 }' "$file" 2>/dev/null || true)"
+            fi
+            # React Native's bundler, Metro. Gradle then says only that node
+            # "finished with non-zero exit value 1", which the Gradle block
+            # below would pick: a customer's four builds on Dec 12, 2026 were
+            # stored as that, each for another package missing from package.json.
+            if [ -z "$s" ]; then
+              s="$(grep -E 'Unable to resolve module .+ from |^[[:space:]]*(ERROR[[:space:]]+|error[[:space:]]+)?SyntaxError: ' "$file" 2>/dev/null | head -n 1 | sed -E 's/^[[:space:]]*(ERROR|error)[[:space:]]+//' || true)"
+            fi
+            # A TypeScript error names the file, line and problem. Next.js ends
+            # with "Failed to type check.", which names nothing.
+            if [ -z "$s" ]; then
+              s="$(grep -E '(\([0-9]+,[0-9]+\):|:[0-9]+:[0-9]+ -) error TS[0-9]+: ' "$file" 2>/dev/null | head -n 1 || true)"
+            fi
+            # Next.js, and other webpack builds: only a heading, replaced below.
+            if [ -z "$s" ]; then
+              s="$(grep -E '^Failed to compile\.?[[:space:]]*$|failed with [0-9]+ errors?:[[:space:]]*$' "$file" 2>/dev/null | head -n 1 || true)"
             fi
             # build_runner names the generator and file ("[SEVERE] freezed on
             # lib/models/user.dart:"), gives the cause on the lines after it,
@@ -281,14 +301,14 @@ jobs:
               ' "$file" 2>/dev/null || true)"
             fi
             if [ -z "$s" ]; then
-              s="$(grep -iE '(^npm (ERR!|error)|ERESOLVE|EUSAGE|Could not find|Unable to resolve|Capacitor.*(error|failed)|failed to|exception|fatal|denied)' "$file" 2>/dev/null | head -n 1 || true)"
+              s="$(grep -iE '(^npm (ERR!|error)|(^|[^a-z])ERESOLVE|EUSAGE|Could not find|Unable to resolve|Capacitor.*(error|failed)|failed to|exception|fatal|denied)' "$file" 2>/dev/null | head -n 1 || true)"
             fi
             # A Node tool's own error, such as expo prebuild's, is a line that
             # starts with "Error:" (or "CommandError:"), after a status line
             # like "✖ Prebuild failed" that the pattern below would pick.
             # Capacitor's CLI starts its errors with "[error]".
             if [ -z "$s" ]; then
-              s="$(grep -E '^([A-Za-z]*Error): |^\[error\] ' "$file" 2>/dev/null | head -n 1 || true)"
+              s="$(grep -E '^([A-Za-z]*Error)( \[[A-Z_]+\])?: |^\[error\] ' "$file" 2>/dev/null | head -n 1 || true)"
             fi
             if [ -z "$s" ]; then
               s="$(grep -iE 'error|failed|exception|fatal|denied' "$file" 2>/dev/null | head -n 1 || true)"
@@ -299,8 +319,37 @@ jobs:
               # so this fallback silently produced an empty summary there.
               s="$(grep -E '\S' "$file" 2>/dev/null | tail -n 1 || true)"
             fi
-            # Trim and cap length
-            printf '%s' "$s" | tr -d '\r' | cut -c1-400
+            # "Build failed with 1 error:" (esbuild, Vite 8, Next.js) and "Failed
+            # to compile." are headings: the cause is on the lines after them.
+            # Next.js puts the file on a line of its own, above the problem, and
+            # Vite 8 draws the code below it, in a frame that names the place.
+            # Vite 8 words every failure this way, so every web build that failed
+            # with it was stored as the heading alone (Dec 30, 2026).
+            if printf '%s\n' "$s" | grep -Eq 'failed with [0-9]+ errors?:[[:space:]]*$|^Failed to compile\.?[[:space:]]*$'; then
+              cause="$(awk '
+                !f && /failed with [0-9]+ errors?:[[:space:]]*$/ {
+                  n = $0; sub(/.*failed with /, "", n); n += 0; f = 1; next
+                }
+                !f && /^Failed to compile\.?[[:space:]]*$/ { f = 1; next }
+                !f || !/[^[:space:]]/ { next }
+                { line = $0; gsub(/[[:space:]]+/, " ", line); sub(/^ /, "", line); sub(/ $/, "", line) }
+                m == "" && place == "" && line ~ /^[^ ]+\.[A-Za-z]+(:[0-9]+:[0-9]+)?$/ { place = line; next }
+                m == "" { m = (place == "" ? "" : place ": ") line; next }
+                place !~ /:[0-9]+$/ && match(line, /\[ ?[^ ]+:[0-9]+:[0-9]+ ?\]/) {
+                  at = substr(line, RSTART + 1, RLENGTH - 2); gsub(/ /, "", at); m = m " (" at ")"
+                }
+                { exit }
+                END {
+                  if (m == "") m = place
+                  if (m != "") print m (n > 1 ? " (the first of " n " errors)" : "")
+                }
+              ' "$file" 2>/dev/null || true)"
+              if [ -n "$cause" ]; then s="$cause"; fi
+            fi
+            rm -f "$file"
+            # Paths from the top of the repo, as the person knows them. Then
+            # trim and cap length.
+            printf '%s' "$s" | tr -d '\r' | LC_ALL=C sed -E 's#/(home|Users)/runner/work/[^/ ]+/[^/ ]+/#./#g; s/^[[:space:]]+//' | cut -c1-400
           }
 
           classify_error() {
@@ -343,6 +392,11 @@ jobs:
             if [[ "$lc" =~ $dart_re ]]; then
               printf 'code_error'; return
             fi
+            # The same for React Native: Metro couldn't bundle the app's code.
+            case "$lc" in
+              *"unable to resolve module "*|*"bundling failed "*|*"error syntaxerror: "*)
+                printf 'code_error'; return ;;
+            esac
             # build_runner couldn't generate the app's code (the step that runs
             # it is named in the haystack): a generator rejected the code.
             case "$lc" in
@@ -385,7 +439,7 @@ jobs:
             # needles — the runner echoes the command before running it, so
             # matching them labelled every install failure an npm_error.
             case "$lc" in
-              *"npm err"*|*"eresolve"*|*"eusage"*|*"peer dep"*|*"unable to resolve dependency"*|*"err_pnpm"*)
+              *"npm err"*|*"code eresolve"*|*"eusage"*|*"peer dep"*|*"unable to resolve dependency"*|*"err_pnpm"*)
                 printf 'npm_error'; return ;;
             esac
             case "$lc" in
@@ -393,7 +447,7 @@ jobs:
                 printf 'capacitor_error'; return ;;
             esac
             case "$lc" in
-              *"error during build"*|*"build failed in"*|*"transform failed"*|*"rollup"*|*"vite build"*)
+              *"error during build"*|*"build failed in"*|*"transform failed"*|*"rollup"*|*"vite build"*|*"build web app"*)
                 printf 'web_build_error'; return ;;
             esac
             printf 'unknown'
@@ -450,7 +504,9 @@ jobs:
             if [ "$status" -ne 0 ]; then
               summary="$(extract_summary "$tmp")"
               [ -z "$summary" ] && summary="$label failed with exit code $status"
-              category="$(classify_error "$label" "$tmp")"
+              # With the summary: Metro prints its error above a stack trace
+              # longer than the end of the log the classifier reads.
+              category="$(classify_error "$label $summary" "$tmp")"
               # Record the failing step so the final-status step can include it.
               echo "$label" > /tmp/lov_failed_step
               printf '%s' "$summary" > /tmp/lov_error_summary
