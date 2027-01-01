@@ -346,6 +346,20 @@ jobs:
               ' "$file" 2>/dev/null || true)"
               if [ -n "$cause" ]; then s="$cause"; fi
             fi
+            # webpack, so Next.js 15, only warns when code asks a file for a
+            # name it doesn't have, and stops later, where the page runs:
+            # "TypeError: (0 , d.useSaved) is not a function". The warning has
+            # both files, the one that asks on a line of its own above it.
+            if printf '%s\n' "$s" | grep -Eq '^TypeError: .* is not a function|^Attempted import error: '; then
+              cause="$(SUMMARY="$s" awk '
+                /^[^ ]+\.[A-Za-z]+$/ { place = $0; next }
+                /^Attempted import error: / {
+                  split($0, part, "\047")
+                  if (index(ENVIRON["SUMMARY"], part[2])) { print (place == "" ? "" : place ": ") $0; exit }
+                }
+              ' "$file" 2>/dev/null || true)"
+              if [ -n "$cause" ]; then s="$cause"; fi
+            fi
             rm -f "$file"
             # Paths from the top of the repo, as the person knows them. Then
             # trim and cap length.
