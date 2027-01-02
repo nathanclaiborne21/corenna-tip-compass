@@ -1009,7 +1009,7 @@ jobs:
                 id: "start_framework",
                 label: "Web framework",
                 status: "pass",
-                message: `${flavorName}${installed?.start ? ` ${installed.start}` : ""} detected. It renders on a server, so for the app Corenna makes a separate client-only build in TanStack Start's SPA mode and packages that; your website's own build is unchanged.`
+                message: `${flavorName}${installed?.start ? ` ${installed.start}` : ""} detected. It renders on a server, so for the app Corenna makes a separate client-only build in TanStack Start's SPA mode and packages that; the version you publish is unchanged.`
               });
             }
             // ── Mobile build ──────────────────────────────────────────────────────────
